@@ -1321,7 +1321,7 @@ describe('Table Row Query', () => {
       // Verify SQL generation with snapshot
       expect(sql).toMatchInlineSnapshot(
         `
-        "with _base_query as (select * from public.test_sql_sort order by test_sql_sort.name asc nulls last, test_sql_sort.value desc nulls first limit 10 offset 0)
+        "with _base_query as (select * from public.test_sql_sort order by test_sql_sort.name asc nulls last, test_sql_sort.value desc nulls first, test_sql_sort.id asc nulls last limit 10 offset 0)
           select id,case
                 when octet_length(name::text) > 10240 
                 then left(name::text, 10240) || '...'
@@ -1351,6 +1351,50 @@ describe('Table Row Query', () => {
       const zItemIndex = queryResult.findIndex((row: any) => row.name === 'Z Item')
       expect(xItemIndex).toBeLessThan(zItemIndex)
     })
+
+    withTestDatabase(
+      'should break ties in user sorts with the primary key so pages do not overlap',
+      async (db) => {
+        // Every row matching the filter shares the same sort value, so without a
+        // unique tie-breaker LIMIT/OFFSET pages can repeat or skip rows
+        await db.executeQuery(`
+          CREATE TABLE test_sort_ties (
+            id SERIAL PRIMARY KEY,
+            tier TEXT
+          );
+
+          INSERT INTO test_sort_ties (tier)
+          SELECT 'medium' FROM generate_series(1, 3331);
+        `)
+
+        const { sql: tablesSql, zod: tablesZod } = pgMeta.tables.list()
+        const tables = tablesZod.parse(await db.executeQuery(tablesSql))
+        const testTable = tables.find((table) => table.name === 'test_sort_ties')
+
+        expect(testTable).toBeDefined()
+
+        const filters: Filter[] = [{ column: 'tier', operator: '~~*', value: 'med' }]
+        const sorts: Sort[] = [
+          { column: 'tier', table: 'test_sort_ties', ascending: false, nullsFirst: false },
+        ]
+
+        const getPageSql = (page: number) =>
+          getTableRowsSql({ table: testTable!, filters, sorts, page, limit: 100 })
+
+        const ids: number[] = []
+        for (let page = 1; page <= 34; page++) {
+          const rows = await db.executeQuery(getPageSql(page))
+          ids.push(...rows.map((row: any) => row.id))
+        }
+
+        expect(ids).toHaveLength(3331)
+        expect(new Set(ids).size).toBe(3331)
+
+        expect(getPageSql(1)).toContain(
+          'order by test_sort_ties.tier desc nulls last, test_sort_ties.id asc nulls last limit 100 offset 0'
+        )
+      }
+    )
 
     withTestDatabase('should generate SQL for special/quoted column names', async (db) => {
       // Create test table with quoted names and insert data
@@ -1969,7 +2013,7 @@ describe('Table Row Query', () => {
 
     // Verify the ORDER BY clause properly quotes the collation column
     expect(sqlWithOrder).toMatchInlineSnapshot(`
-      "with _base_query as (select * from public.test order by test."collation" asc nulls last limit 100 offset 0)
+      "with _base_query as (select * from public.test order by test."collation" asc nulls last, test.id asc nulls last limit 100 offset 0)
         select id,case
               when octet_length("collation"::text) > 10240 
               then left("collation"::text, 10240) || '...'

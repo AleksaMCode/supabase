@@ -191,6 +191,16 @@ export const getTableRowsSql = ({
     sorts.forEach((x) => {
       queryChains = queryChains.order(x.table, x.column, x.ascending, x.nullsFirst)
     })
+
+    // Rows that tie on the user's sorts have no defined order, so LIMIT/OFFSET pages
+    // could repeat or skip them. The primary key gives every row a unique position.
+    const sortedColumns = new Set(sorts.map((x) => x.column))
+    const tieBreakerColumns = ((table as PGTable).primary_keys ?? [])
+      .map((pk) => pk.name)
+      .filter((col) => !sortedColumns.has(col) && !sortExcludedColumns.includes(col))
+    tieBreakerColumns.forEach((col) => {
+      queryChains = queryChains.order(table.name, col)
+    })
   }
 
   // getPagination is expecting to start from 0
